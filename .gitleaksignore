@@ -1,0 +1,6 @@
+# False positives: these `scenarioKey` values are demo scenario names, not secrets.
+5bb9d85d75d10cff8612668f862cda775d94086f:frontend/lib/entity-resolution-api.js:generic-api-key:183
+5bb9d85d75d10cff8612668f862cda775d94086f:frontend/lib/entity-resolution-api.js:generic-api-key:197
+5bb9d85d75d10cff8612668f862cda775d94086f:frontend/lib/entity-resolution-api.js:generic-api-key:211
+5bb9d85d75d10cff8612668f862cda775d94086f:frontend/lib/entity-resolution-api.js:generic-api-key:281
+5bb9d85d75d10cff8612668f862cda775d94086f:frontend/lib/entity-resolution-api.js:generic-api-key:295

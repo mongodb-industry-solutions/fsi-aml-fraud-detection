@@ -1,10 +1,22 @@
 # FSI Fraud Detection - Unified Pod Deployment
 # Deploys frontend + fraud backend + AML backend as 3 containers in same pod
+#
+# Flow: staging push -> build -> deploy staging -> Playwright QA Job (frontend/tests/) -> quality gate
+#       -> build the prod-configured frontend -> retag as prod-tree-<tree hash of the commit>
+#       main push -> find the images for main's tree hash -> deploy prod (none found: fail).
+# Production never builds images.
 
 kind: pipeline
 type: kubernetes
 name: staging
 
+# One staging run at a time: runs share one staging release, one QA Job name
+# and the :latest QA image, so overlapping runs would test each other's code.
+concurrency:
+  limit: 1
+
+# No paths filter: every commit changes the tree hash, so every commit needs
+# its own images or the release to main finds none.
 trigger:
   branch:
     - staging
@@ -18,7 +30,7 @@ steps:
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
       repo: industrysolutions/fsi-fraud-detection-frontend
       tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}
         - latest
       dockerfile: docker/Dockerfile.frontend
       access_key:
@@ -41,7 +53,7 @@ steps:
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
       repo: industrysolutions/fsi-fraud-detection-backend
       tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}
         - latest
       dockerfile: Dockerfile.backend
       access_key:
@@ -60,7 +72,7 @@ steps:
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
       repo: industrysolutions/fsi-fraud-detection-aml-backend
       tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}
         - latest
       dockerfile: Dockerfile.aml-backend
       access_key:
@@ -83,7 +95,7 @@ steps:
       values:
         # Frontend main container
         - 'image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-frontend'
-        - 'image.tag=git-${DRONE_COMMIT_SHA:0:7}'
+        - 'image.tag=git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}'
         # Ingress configuration
         - 'ingress.enabled=true'
         - 'ingress.hosts[0]=fsi-fraud-detection.industrysolutions.staging.corp.mongodb.com'
@@ -99,7 +111,7 @@ steps:
         - 'resources.requests.memory=150Mi'
         # Sidecar: Fraud Backend
         - 'sidecarContainers[0].name=fraud-backend'
-        - 'sidecarContainers[0].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-backend:git-${DRONE_COMMIT_SHA:0:7}'
+        - 'sidecarContainers[0].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-backend:git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}'
         - 'sidecarContainers[0].ports[0].containerPort=8000'
         - 'sidecarContainers[0].ports[0].name=fraud-api'
         - 'sidecarContainers[0].resources.limits.cpu=350m'
@@ -108,7 +120,7 @@ steps:
         - 'sidecarContainers[0].resources.requests.memory=256Mi'
         # Sidecar: AML Backend
         - 'sidecarContainers[1].name=aml-backend'
-        - 'sidecarContainers[1].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-aml-backend:git-${DRONE_COMMIT_SHA:0:7}'
+        - 'sidecarContainers[1].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-aml-backend:git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}'
         - 'sidecarContainers[1].ports[0].containerPort=8001'
         - 'sidecarContainers[1].ports[0].name=aml-api'
         - 'sidecarContainers[1].resources.limits.cpu=350m'
@@ -123,26 +135,132 @@ steps:
       event:
         - push
 
----
-kind: pipeline
-type: kubernetes
-name: production
+  # Images that cannot start must not get a prod tag.
+  - name: wait-for-staging-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      STAGING_KUBE_TOKEN:
+        from_secret: staging_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --namespace=industrysolutions"
+        if ! $K rollout status deployment/fsi-fraud-detection-web-app --timeout=300s; then
+          echo "❌ Staging rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=fsi-fraud-detection -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Staging rollout complete"
+    when:
+      event:
+        - push
 
-trigger:
-  branch:
-    - main
+  # ---------- QA against staging ----------
+  - name: publish-qatest
+    image: plugins/kaniko-ecr
+    settings:
+      create_repository: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/fsi-fraud-detection-qa-test
+      dockerfile: Dockerfile.test
+      tags:
+        - latest
+      access_key:
+        from_secret: ecr_access_key
+      secret_key:
+        from_secret: ecr_secret_key
+    when:
+      event:
+        - push
 
-steps:
-  # Step 1: Build Frontend Image
+  - name: kubectl-apply
+    image: alpine/k8s:1.31.5
+    environment:
+      STAGING_KUBE_TOKEN:
+        from_secret: staging_kubernetes_token
+    commands:
+      - sed "s/__BUILD_NUMBER__/${DRONE_BUILD_NUMBER}/g" environment/qa-test-batchjob.yaml > /tmp/job.yaml
+      - >-
+        kubectl delete job fsi-fraud-detection-qatest
+        --server=https://api.staging.corp.mongodb.com --token="$STAGING_KUBE_TOKEN" --namespace=industrysolutions
+        --ignore-not-found
+      - >-
+        kubectl apply -f /tmp/job.yaml
+        --server=https://api.staging.corp.mongodb.com --token="$STAGING_KUBE_TOKEN" --namespace=industrysolutions
+      - |
+        echo "Waiting for fsi-fraud-detection-qatest job to complete."
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --namespace=industrysolutions"
+        for i in $(seq 1 60); do            # 60 x 20s = 20 min timeout
+          S=$($K get job fsi-fraud-detection-qatest -o jsonpath='{.status.succeeded}')
+          F=$($K get job fsi-fraud-detection-qatest -o jsonpath='{.status.failed}')
+          echo "succeeded=$S failed=$F"
+          if [ "$${S:-0}" -ge 1 ]; then echo "✅ Test job completed"; exit 0; fi
+          if [ "$${F:-0}" -ge 1 ]; then
+            echo "❌ Test job failed. The quality gate decides from the report."
+            $K logs job/fsi-fraud-detection-qatest -c qatest --tail=200 || true
+            exit 0
+          fi
+          sleep 20
+        done
+        echo "❌ Timed out waiting for fsi-fraud-detection-qatest"
+        exit 1
+    when:
+      event:
+        - push
+
+  # Gate promotion on QA results
+  - name: quality-gate
+    image: alpine
+    environment:
+      BUCKET: ist-e2e-test-results
+      AWS_ACCESS_KEY_ID:
+        from_secret: s3_access_key
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: s3_secret_key
+    commands:
+      - apk add --no-cache jq aws-cli
+      - |
+        aws s3 cp "s3://$BUCKET/qa-test/fsi-fraud-detection/staging/${DRONE_BUILD_NUMBER}/results.json" results.json
+        PASSED=$(jq -e '.stats.expected'   results.json)
+        FAILED=$(jq -e '.stats.unexpected' results.json)
+        FLAKY=$(jq -e '.stats.flaky'       results.json)
+        SKIPPED=$(jq -e '.stats.skipped'   results.json)
+        ERRORS=$(jq -e '.errors | length'  results.json)
+        echo "Passed: $PASSED  Failed: $FAILED  Flaky: $FLAKY  Skipped: $SKIPPED  Errors: $ERRORS"
+
+        # Fail closed on anything unexpected
+        for v in "$PASSED" "$FAILED" "$FLAKY" "$SKIPPED" "$ERRORS"; do
+          case "$v" in ''|*[!0-9]*) echo "❌ Could not parse results"; exit 1;; esac
+        done
+        # Errors outside any test (e.g. a spec file that fails to load) are not counted in stats
+        if [ "$ERRORS" -gt 0 ]; then
+          jq -r '.errors[].message' results.json
+          echo "❌ $ERRORS run-level errors — blocking prod promotion"; exit 1
+        fi
+        if [ "$PASSED" -eq 0 ] && [ "$FLAKY" -eq 0 ]; then
+          echo "❌ No tests passed"; exit 1
+        fi
+        # The suite skips the AI assessment test when the fraud backend is down
+        if [ "$SKIPPED" -gt 0 ]; then
+          echo "❌ $SKIPPED tests skipped — blocking prod promotion"; exit 1
+        fi
+        if [ "$FAILED" -gt 0 ]; then
+          echo "❌ $FAILED tests failed — blocking prod promotion"; exit 1
+        fi
+        echo "✅ QA passed — promoting to prod"
+    when:
+      event:
+        - push
+
+  # The frontend bakes BIAN_MODEL_URL at build time, so prod gets its own build of the same commit.
   - name: publish-frontend-prod
     image: plugins/kaniko-ecr
     settings:
       create_repository: true
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
-      repo: industrysolutions/fsi-fraud-detection-bian-frontend
+      repo: industrysolutions/fsi-fraud-detection-frontend
       tags:
-        - git-${DRONE_COMMIT_SHA:0:7}-prod
-        - prod-latest
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}-prodcfg
       dockerfile: docker/Dockerfile.frontend
       access_key:
         from_secret: ecr_access_key
@@ -156,45 +274,120 @@ steps:
       event:
         - push
 
-  # Step 2: Build Fraud Backend Image
-  - name: publish-backend-prod
-    image: plugins/kaniko-ecr
-    settings:
-      create_repository: true
-      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
-      repo: industrysolutions/fsi-fraud-detection-bian-backend
-      tags:
-        - git-${DRONE_COMMIT_SHA:0:7}-prod
-        - prod-latest
-      dockerfile: Dockerfile.backend
-      access_key:
-        from_secret: ecr_access_key
-      secret_key:
-        from_secret: ecr_secret_key
+  # The tree hash survives the merge into main, so production derives the same tag.
+  - name: compute-prod-tag
+    image: alpine/git:latest
+    commands:
+      - |
+        set -eu
+        # Assign first: inside echo, a git failure would be ignored.
+        TREE=$(git rev-parse 'HEAD^{tree}')
+        echo "prod-tree-$TREE" > .image-tag
+        cat .image-tag
     when:
       event:
         - push
 
-  # Step 3: Build AML Backend Image
-  - name: publish-aml-backend-prod
-    image: plugins/kaniko-ecr
-    settings:
-      create_repository: true
-      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
-      repo: industrysolutions/fsi-fraud-detection-bian-aml-backend
-      tags:
-        - git-${DRONE_COMMIT_SHA:0:7}-prod
-        - prod-latest
-      dockerfile: Dockerfile.aml-backend
-      access_key:
+  - name: retag-image-for-prod
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
         from_secret: ecr_access_key
-      secret_key:
+      AWS_SECRET_ACCESS_KEY:
         from_secret: ecr_secret_key
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -e
+        PROD_TAG=$(cat .image-tag)
+
+        for COMP in frontend backend aml-backend; do
+          NAME="industrysolutions/fsi-fraud-detection-$COMP"
+          SOURCE_TAG="git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+          if [ "$COMP" = "frontend" ]; then SOURCE_TAG="$SOURCE_TAG-prodcfg"; fi
+          MANIFEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$SOURCE_TAG" --query 'images[0].imageManifest' --output text)
+          if [ -z "$MANIFEST" ] || [ "$MANIFEST" = "None" ]; then
+            echo "❌ Image $NAME:$SOURCE_TAG not found in ECR"
+            exit 1
+          fi
+          if ! OUT=$(aws ecr put-image --repository-name "$NAME" --image-tag "$PROD_TAG" --image-manifest "$MANIFEST" 2>&1); then
+            case "$OUT" in
+              *AlreadyExistsException*) echo "⚠️  $NAME:$PROD_TAG already exists, checking its digest" ;;
+              *) echo "$OUT"; exit 1 ;;
+            esac
+          fi
+          # With immutable tags, an existing prod tag can point to an earlier build of this tree.
+          SOURCE_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$SOURCE_TAG" --query 'images[0].imageId.imageDigest' --output text)
+          PROD_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$PROD_TAG" --query 'images[0].imageId.imageDigest' --output text)
+          if [ "$PROD_DIGEST" != "$SOURCE_DIGEST" ]; then
+            echo "❌ $NAME:$PROD_TAG is $PROD_DIGEST, but this build produced $SOURCE_DIGEST"
+            exit 1
+          fi
+          echo "✅ Retagged $NAME:$SOURCE_TAG as $PROD_TAG"
+        done
     when:
       event:
         - push
 
-  # Step 4: Deploy Combined Pod to Production
+---
+kind: pipeline
+type: kubernetes
+name: production
+
+# One release at a time, so an older one cannot finish after a newer one.
+concurrency:
+  limit: 1
+
+trigger:
+  branch:
+    - main
+
+steps:
+  # Edit production-combined.yaml in the build workspace only; it is never committed.
+  - name: set-prod-image
+    image: alpine/git:latest
+    commands:
+      - apk add --no-cache yq
+      - |
+        set -eu
+        TAG="prod-tree-$(git rev-parse 'HEAD^{tree}')"
+        echo "$TAG" > .image-tag
+        export TAG
+        REG="795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions"
+        yq -i '.image.tag = strenv(TAG)' environment/production-combined.yaml
+        yq -i "(.sidecarContainers[] | select(.name == \"fraud-backend\")).image = \"$REG/fsi-fraud-detection-backend:\" + strenv(TAG)" environment/production-combined.yaml
+        yq -i "(.sidecarContainers[] | select(.name == \"aml-backend\")).image = \"$REG/fsi-fraud-detection-aml-backend:\" + strenv(TAG)" environment/production-combined.yaml
+    when:
+      event:
+        - push
+
+  # Stop before Helm if any image never passed QA.
+  - name: verify-prod-image
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
+        from_secret: ecr_access_key
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: ecr_secret_key
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -eu
+        TAG=$(cat .image-tag)
+        for COMP in frontend backend aml-backend; do
+          NAME="industrysolutions/fsi-fraud-detection-$COMP"
+          DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$TAG" --query 'images[0].imageId.imageDigest' --output text)
+          if [ -z "$DIGEST" ] || [ "$DIGEST" = "None" ]; then
+            echo "❌ No QA-passed image $NAME:$TAG. Check the staging pipeline, then restart this build."
+            exit 1
+          fi
+          echo "✅ $NAME:$TAG $DIGEST"
+        done
+    when:
+      event:
+        - push
+
+  # Deploy Combined Pod to Production
   - name: deploy-production
     image: public.ecr.aws/kanopy/drone-helm:v3
     settings:
@@ -205,8 +398,7 @@ steps:
       release: fsi-fraud-detection-bian-prod
       values:
         # Frontend main container
-        - 'image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-bian-frontend'
-        - 'image.tag=git-${DRONE_COMMIT_SHA:0:7}-prod'
+        - 'image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-frontend'
         # Ingress configuration
         - 'ingress.enabled=true'
         - 'ingress.hosts[0]=fsi-fraud-detection-bian.industrysolutions.prod.corp.mongodb.com'
@@ -222,7 +414,6 @@ steps:
         - 'resources.requests.memory=150Mi'
         # Sidecar: Fraud Backend
         - 'sidecarContainers[0].name=fraud-backend'
-        - 'sidecarContainers[0].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-bian-backend:git-${DRONE_COMMIT_SHA:0:7}-prod'
         - 'sidecarContainers[0].ports[0].containerPort=8000'
         - 'sidecarContainers[0].ports[0].name=fraud-api'
         - 'sidecarContainers[0].resources.limits.cpu=350m'
@@ -231,7 +422,6 @@ steps:
         - 'sidecarContainers[0].resources.requests.memory=256Mi'
         # Sidecar: AML Backend
         - 'sidecarContainers[1].name=aml-backend'
-        - 'sidecarContainers[1].image=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-bian-aml-backend:git-${DRONE_COMMIT_SHA:0:7}-prod'
         - 'sidecarContainers[1].ports[0].containerPort=8001'
         - 'sidecarContainers[1].ports[0].name=aml-api'
         - 'sidecarContainers[1].resources.limits.cpu=350m'
@@ -242,6 +432,26 @@ steps:
       kubernetes_token:
         from_secret: prod_kubernetes_token
       values_files: ['environment/production-combined.yaml']
+    when:
+      event:
+        - push
+
+  # Helm returns before the pods are ready, so a green build needs this wait.
+  - name: wait-for-prod-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      PROD_KUBE_TOKEN:
+        from_secret: prod_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.prod.corp.mongodb.com --token=$PROD_KUBE_TOKEN --namespace=industrysolutions"
+        if ! $K rollout status deployment/fsi-fraud-detection-bian-prod-web-app --timeout=300s; then
+          echo "❌ Production rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=fsi-fraud-detection-bian-prod -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Production rollout complete"
     when:
       event:
         - push

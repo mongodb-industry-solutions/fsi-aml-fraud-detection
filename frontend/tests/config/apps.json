@@ -1,0 +1,11 @@
+{
+  "threat-sight": {
+    "name": "ThreatSight 360",
+    "local": {
+      "frontend": "http://localhost:8080"
+    },
+    "staging": {
+      "frontend": "http://fsi-fraud-detection-web-app:80"
+    }
+  }
+}

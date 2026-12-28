@@ -9,6 +9,10 @@
 # `relationships`. Flip all three together — a mixed set resolves CUST- entities
 # against legacy data and renders empty results with no error.
 
+# The pipeline replaces every set-by-pipeline tag with prod-tree-<tree hash>.
+image:
+  tag: set-by-pipeline
+
 # Frontend main container environment variables
 env:
   NODE_ENV: production
@@ -27,7 +31,7 @@ env:
 sidecarContainers:
   # Fraud Detection Backend (port 8000)
   - name: fraud-backend
-    image: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-bian-backend:prod-latest
+    image: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-backend:set-by-pipeline
     imagePullPolicy: Always # Always pull latest image to avoid stale cache
     ports:
       - containerPort: 8000
@@ -75,7 +79,7 @@ sidecarContainers:
 
   # AML/KYC Backend (port 8001)
   - name: aml-backend
-    image: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-bian-aml-backend:prod-latest
+    image: 795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/fsi-fraud-detection-aml-backend:set-by-pipeline
     imagePullPolicy: Always # Always pull latest image to avoid stale cache
     ports:
       - containerPort: 8001

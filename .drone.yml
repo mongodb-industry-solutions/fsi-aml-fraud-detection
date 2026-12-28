@@ -8,6 +8,96 @@
 
 kind: pipeline
 type: kubernetes
+name: validate-pr
+
+trigger:
+  event:
+    - pull_request
+  branch:
+    - staging
+    - main
+
+steps:
+  # Security gates run on every PR regardless of which files changed.
+  - name: secret-scan
+    image: zricethezav/gitleaks:latest
+    commands:
+      - gitleaks detect --source . --verbose
+    when:
+      event:
+        - pull_request
+
+  - name: dependency-scan
+    image: ghcr.io/aquasecurity/trivy:0.77.0
+    commands:
+      - trivy fs --severity CRITICAL --exit-code 1 .
+    when:
+      event:
+        - pull_request
+
+  - name: build-check-frontend
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/fsi-fraud-detection-frontend
+      dockerfile: docker/Dockerfile.frontend
+    when:
+      event:
+        - pull_request
+      paths:
+        include:
+          - "frontend/**"
+          - "docker/Dockerfile.frontend"
+
+  - name: build-check-backend
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/fsi-fraud-detection-backend
+      dockerfile: Dockerfile.backend
+    when:
+      event:
+        - pull_request
+      paths:
+        include:
+          - "backend/**"
+          - "Dockerfile.backend"
+
+  - name: build-check-aml-backend
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/fsi-fraud-detection-aml-backend
+      dockerfile: Dockerfile.aml-backend
+    when:
+      event:
+        - pull_request
+      paths:
+        include:
+          - "aml-backend/**"
+          - "Dockerfile.aml-backend"
+
+  - name: build-check-qatest
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/fsi-fraud-detection-qa-test
+      dockerfile: Dockerfile.test
+    when:
+      event:
+        - pull_request
+      paths:
+        include:
+          - "frontend/**"
+          - "Dockerfile.test"
+
+---
+kind: pipeline
+type: kubernetes
 name: staging
 
 # One staging run at a time: runs share one staging release, one QA Job name
@@ -20,6 +110,8 @@ concurrency:
 trigger:
   branch:
     - staging
+  event:
+    - push
 
 steps:
   # Step 1: Build Frontend Image
@@ -341,6 +433,8 @@ concurrency:
 trigger:
   branch:
     - main
+  event:
+    - push
 
 steps:
   # Edit production-combined.yaml in the build workspace only; it is never committed.

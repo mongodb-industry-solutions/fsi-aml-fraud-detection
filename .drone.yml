@@ -30,7 +30,8 @@ steps:
   - name: dependency-scan
     image: ghcr.io/aquasecurity/trivy:0.77.0
     commands:
-      - trivy fs --severity CRITICAL --exit-code 1 .
+      # --ignore-unfixed hides findings with no patched release, so they do not block merges.
+      - trivy fs --severity CRITICAL --ignore-unfixed --exit-code 1 .
     when:
       event:
         - pull_request

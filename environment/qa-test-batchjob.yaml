@@ -17,6 +17,8 @@ spec:
     spec:
       serviceAccountName: kanopy-staging-cicd-irsa
       restartPolicy: Never
+      # The uploader sidecar is told to stop as soon as the tests exit; this is its time to finish uploading
+      terminationGracePeriodSeconds: 120
       volumes:
         - name: reports
           emptyDir: {}

@@ -38,20 +38,22 @@ test.describe('ThreatSight 360 - E2E User Workflows', () => {
     frontendUrl = EnvironmentHelper.getFrontendUrl(appName, envName);
 
     // Probe the fraud backend through the frontend proxy. The Evaluate flow
-    // (FS-TS-06) needs it; non-OK / throw => skip that test.
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const res = await fetch(
-        `${frontendUrl.replace(/\/$/, '')}/api/fraud/customers/`,
-        { signal: controller.signal }
-      );
-      backendReady = res.ok;
-    } catch {
-      backendReady = false;
-    } finally {
-      clearTimeout(timer);
-    }
+    // (FS-TS-06) needs it; still failing after 60s => skip that test.
+    // Retried because the pod counts as rolled out before the backend is listening.
+    test.setTimeout(90_000);
+    const deadline = Date.now() + 60_000;
+    do {
+      try {
+        const res = await fetch(
+          `${frontendUrl.replace(/\/$/, '')}/api/fraud/customers/`,
+          { signal: AbortSignal.timeout(5000) }
+        );
+        backendReady = res.ok;
+      } catch {
+        backendReady = false;
+      }
+      if (!backendReady) await new Promise(resolve => setTimeout(resolve, 3000));
+    } while (!backendReady && Date.now() < deadline);
   });
 
   test.beforeEach(async ({ page, context }) => {

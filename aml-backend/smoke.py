@@ -71,7 +71,7 @@ def request_json(method, url, **kwargs):
 
 def wait_for_services():
     """A completed rollout does not guarantee that every container is listening."""
-    for url in (FRONTEND_URL, f"{FRAUD_URL}/simple-test/", f"{AML_URL}/health"):
+    for url in (FRONTEND_URL, f"{FRAUD_URL}/", f"{AML_URL}/health"):
         for _ in range(30):
             try:
                 SESSION.get(url, timeout=2).raise_for_status()
@@ -148,15 +148,19 @@ def check_aml_data():
     activity = request_json("GET", f"{AML_URL}/transactions/{entity_id}/transactions", params={"limit": 1})
     assert activity.get("transactions"), f"No transaction activity for {entity_id}"
 
-    relationships = request_json("GET", f"{AML_URL}/relationships", params={"limit": 1})
-    assert relationships.get("relationships"), "No relationships returned"
-    network_entity_id = relationships["relationships"][0]["source"]["entityId"]
-    network = request_json(
-        "GET",
-        f"{AML_URL}/relationships/network/{network_entity_id}",
-        params={"max_depth": 1, "min_strength": 0},
-    )
-    assert network.get("edges"), f"No relationship network edges for {network_entity_id}"
+    # Use the same network endpoint as the frontend, not the legacy /relationships API.
+    candidates = [flagged] + [entity for entity in entities if entity is not flagged]
+    for candidate in candidates[:10]:
+        network_entity_id = candidate["entityId"]
+        network = request_json(
+            "GET",
+            f"{AML_URL}/network/{network_entity_id}",
+            params={"max_depth": 1, "min_strength": 0, "include_risk_analysis": "false"},
+        )
+        if network.get("edges"):
+            break
+    else:
+        raise AssertionError("No relationship network edges found for investigable entities")
     print("ok  BIAN entity, transaction and relationship joins")
     return flagged
 
@@ -164,13 +168,26 @@ def check_aml_data():
 def check_search(entity):
     name = entity.get("name", {}).get("full")
     assert name, f"Entity {entity['entityId']} has no full name"
-    matches = request_json(
+    search = request_json(
         "POST",
-        f"{AML_URL}/search/atlas/entity_matches",
-        params={"limit": 5},
-        json={"name_full": name},
+        f"{AML_URL}/api/v1/resolution/comprehensive-search",
+        json={
+            "entity": {
+                "fullName": name,
+                "entityType": (entity.get("entityType") or "individual").lower(),
+            },
+            "searchConfig": {
+                "enableAtlasSearch": True,
+                "enableVectorSearch": True,
+                "maxResults": 5,
+                "confidenceThreshold": 0.3,
+                "includeNetworkHints": True,
+            },
+        },
     )
-    assert matches.get("totalMatches", 0) > 0, "Atlas Search returned no match for an existing entity"
+    assert search.get("atlasResults"), "Comprehensive search returned no Atlas Search matches"
+    assert search.get("vectorResults"), "Comprehensive search returned no vector matches"
+    assert search.get("hybridResults"), "Comprehensive search returned no hybrid matches"
 
     similar = request_json(
         "POST",
@@ -181,7 +198,7 @@ def check_search(entity):
 
     typologies = request_json("GET", f"{AML_URL}/agents/typologies")
     assert typologies.get("typologies"), "Agent typology library is empty"
-    print("ok  Atlas Search, entity vector search and agent reference data")
+    print("ok  comprehensive entity search, similar profiles and agent reference data")
 
 
 def check_chat_flow():

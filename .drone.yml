@@ -1,7 +1,8 @@
 # FSI Fraud Detection - Unified Pod Deployment
 # Deploys frontend + fraud backend + AML backend as 3 containers in same pod
 #
-# Flow: staging push -> build -> deploy staging -> Playwright QA Job (frontend/tests/) -> quality gate
+# Flow: staging push -> build -> deploy staging -> backend smoke test
+#       -> Playwright QA Job (frontend/tests/) -> quality gate
 #       -> build the prod-configured frontend -> retag as prod-tree-<tree hash of the commit>
 #       main push -> find the images for main's tree hash -> deploy prod (none found: fail).
 # Production never builds images.
@@ -244,6 +245,21 @@ steps:
           exit 1
         fi
         echo "✅ Staging rollout complete"
+    when:
+      event:
+        - push
+
+  # Real calls to MongoDB, Search and Bedrock from inside the new pod.
+  - name: smoke-test-staging
+    image: alpine/k8s:1.31.5
+    environment:
+      STAGING_KUBE_TOKEN:
+        from_secret: staging_kubernetes_token
+    commands:
+      - |
+        set -e
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --namespace=industrysolutions"
+        $K exec deployment/fsi-fraud-detection-web-app -c aml-backend -- python smoke.py
     when:
       event:
         - push
@@ -547,6 +563,21 @@ steps:
           exit 1
         fi
         echo "✅ Production rollout complete"
+    when:
+      event:
+        - push
+
+  # Verify the deployed production dependencies, not just pod readiness.
+  - name: smoke-test-prod
+    image: alpine/k8s:1.31.5
+    environment:
+      PROD_KUBE_TOKEN:
+        from_secret: prod_kubernetes_token
+    commands:
+      - |
+        set -e
+        K="kubectl --server=https://api.prod.corp.mongodb.com --token=$PROD_KUBE_TOKEN --namespace=industrysolutions"
+        $K exec deployment/fsi-fraud-detection-bian-prod-web-app -c aml-backend -- python smoke.py
     when:
       event:
         - push
